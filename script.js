@@ -126,6 +126,7 @@ function optionsHtml(options, selected, placeholder) {
 
 let rows = [blankRow()];
 let currentAuditId = null;
+let latestDraftDocs = [];
 let latestDocs = []; // last snapshot from Firestore, kept for client-side search filtering
 
 const DRAFT_KEY = 'auditDraftV1';
@@ -274,6 +275,7 @@ document.addEventListener('keydown', e => {
   if (savedAuditsModal.style.display === 'flex') closeSavedAuditsModal();
   if (deletedAuditsModal.style.display === 'flex') closeDeletedModal();
   if (archivedAuditsModal.style.display === 'flex') closeArchivedModal();
+  if (draftsModal.style.display === 'flex') closeDraftsModal();
   if (summaryModal.style.display === 'flex') closeSummaryModal();
 });
 const statusMsg = document.getElementById('statusMsg');
@@ -576,6 +578,62 @@ document.getElementById('rosterFileInput').addEventListener('change', async e =>
     setStatus(err.message || 'Failed to upload roster', 'err');
   } finally {
     e.target.value = '';
+  }
+});
+
+// Parses text copied straight out of Excel — tab-separated columns, one row per line —
+// with no file, no spreadsheet library, and nothing that can be blocked by browser
+// tracking-prevention settings. Assumes the standard column order used everywhere else
+// in this app: Win ID, Employee Name, Supervisor Name. Skips a header row if present.
+function parsePastedRoster(text) {
+  const lines = text.split(/\r?\n/).map(l => l.trim()).filter(l => l.length > 0);
+  if (!lines.length) return {};
+
+  let startIdx = 0;
+  const firstCols = lines[0].split('\t');
+  if (firstCols.some(c => /win\s*id/i.test(c))) {
+    startIdx = 1; // looks like a header row — skip it
+  }
+
+  const roster = {};
+  for (let i = startIdx; i < lines.length; i++) {
+    const cols = lines[i].split('\t');
+    if (cols.length < 3) continue;
+    const winId = (cols[0] || '').trim();
+    const agentName = (cols[1] || '').trim();
+    const teamLeader = (cols[2] || '').trim();
+    if (!winId) continue;
+    roster[winId] = { agentName, teamLeader };
+  }
+  return roster;
+}
+
+document.getElementById('updateRosterFromPasteBtn').addEventListener('click', async () => {
+  const pasteArea = document.getElementById('rosterPasteArea');
+  const text = pasteArea.value;
+  if (!text.trim()) {
+    setStatus('Paste roster data first', 'err');
+    return;
+  }
+
+  const parsedRoster = parsePastedRoster(text);
+  const count = Object.keys(parsedRoster).length;
+  if (!count) {
+    setStatus('No valid rows found — make sure it\'s Win ID, Employee Name, Supervisor Name in that order', 'err');
+    return;
+  }
+  if (!confirm(`Found ${count} agents in the pasted data. Replace the current roster with this?`)) {
+    return;
+  }
+
+  setStatus('Updating roster…');
+  try {
+    await setDoc(rosterDocRef, { entries: parsedRoster, updatedAt: serverTimestamp(), count });
+    pasteArea.value = '';
+    setStatus(`Roster updated — ${count} agents loaded`, 'ok');
+  } catch (err) {
+    console.error(err);
+    setStatus(err.message || 'Failed to update roster', 'err');
   }
 });
 
@@ -2125,7 +2183,10 @@ searchArchivedInput.addEventListener('input', () => renderArchivedListFromDocs(l
 try {
   const q = query(auditsCol, orderBy('savedAt', 'desc'));
   onSnapshot(q, snapshot => {
-    latestDocs = snapshot.docs;
+    // Drafts live in the same collection but are kept out of every list, stat and summary.
+    latestDraftDocs = snapshot.docs.filter(d => d.data().draft && !d.data().deleted);
+    latestDocs = snapshot.docs.filter(d => !d.data().draft);
+    renderDraftsList();
     renderSavedListFromDocs(latestDocs);
     renderDeletedListFromDocs(latestDocs);
     renderArchivedListFromDocs(latestDocs);
@@ -2208,7 +2269,14 @@ document.getElementById('saveBtn').addEventListener('click', async () => {
     const data = collectFormData();
     data.savedAt = serverTimestamp();
 
-    if (currentAuditId) {
+    if (currentAuditId && latestDraftDocs.some(d => d.id === currentAuditId)) {
+      // Finalising a parked draft: it becomes a normal, not-yet-sent audit.
+      data.draft = false;
+      data.draftedAt = null;
+      data.emailSent = false;
+      data.loggedInQA = false;
+      await updateDoc(doc(db, 'audits', currentAuditId), data);
+    } else if (currentAuditId) {
       await updateDoc(doc(db, 'audits', currentAuditId), data);
     } else {
       data.emailSent = false; // new audits always start as not-yet-sent
@@ -2226,6 +2294,155 @@ document.getElementById('saveBtn').addEventListener('click', async () => {
     saveBtn.disabled = false;
   }
 });
+
+
+/* ---------------- Drafts ---------------- */
+const draftsModal = document.getElementById('draftsModal');
+const draftsListEl = document.getElementById('draftsList');
+const draftsBadge = document.getElementById('draftsBadge');
+
+function openDraftsModal() { draftsModal.style.display = 'flex'; document.body.style.overflow = 'hidden'; }
+function closeDraftsModal() { draftsModal.style.display = 'none'; document.body.style.overflow = ''; }
+document.getElementById('openDraftsBtn').addEventListener('click', openDraftsModal);
+document.getElementById('closeDraftsModalBtn').addEventListener('click', closeDraftsModal);
+draftsModal.addEventListener('click', e => { if (e.target === draftsModal) closeDraftsModal(); });
+
+function formHasContent() {
+  const d = collectFormData();
+  return ['winId', 'ani', 'agentName', 'caseId', 'interactionDate'].some(k => (d[k] || '').trim())
+    || (d.rows || []).some(r => (r.category || r.parameter || r.constraint || r.remark || '').trim());
+}
+
+function startBlankForm() {
+  const remembered = recallPeople() || {};
+  applyFormData({
+    hdrWin: val('hdrWin'), winId: '', ani: '', agentName: '', caseId: '',
+    teamLeader: remembered.teamLeader || '',
+    interactionDate: '', evalDate: todayFormatted(), rows: [blankRow()]
+  });
+}
+
+document.getElementById('saveDraftBtn').addEventListener('click', async () => {
+  if (!formHasContent()) { setStatus('Nothing to put in drafts yet', 'err'); return; }
+  const btn = document.getElementById('saveDraftBtn');
+  btn.disabled = true;
+  setStatus('Saving draft…');
+  try {
+    const data = collectFormData();
+    data.draft = true;
+    data.draftedAt = serverTimestamp();
+    data.savedAt = serverTimestamp();
+    const isExistingDraft = currentAuditId && latestDraftDocs.some(d => d.id === currentAuditId);
+    if (isExistingDraft) {
+      await updateDoc(doc(db, 'audits', currentAuditId), data);
+    } else if (currentAuditId) {
+      // Already a real saved audit — park a copy instead of turning the saved one into a draft.
+      data.emailSent = false; data.loggedInQA = false;
+      await addDoc(auditsCol, data);
+    } else {
+      data.emailSent = false; data.loggedInQA = false;
+      await addDoc(auditsCol, data);
+    }
+    currentAuditId = null;
+    startBlankForm();
+    saveDraft();
+    setStatus('Saved to Drafts — form is ready for the next audit', 'ok');
+  } catch (e) {
+    console.error(e);
+    setStatus('Failed to save draft — try again', 'err');
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+function renderDraftsList() {
+  draftsBadge.textContent = latestDraftDocs.length;
+  draftsBadge.style.display = latestDraftDocs.length ? 'inline-block' : 'none';
+  if (!latestDraftDocs.length) {
+    draftsListEl.innerHTML = '<p class="empty-note">No drafts. Use "Save as draft" to park an audit and come back to it later.</p>';
+    return;
+  }
+  const sorted = [...latestDraftDocs].sort((a, b) => {
+    const ta = a.data().draftedAt && a.data().draftedAt.toMillis ? a.data().draftedAt.toMillis() : Infinity;
+    const tb = b.data().draftedAt && b.data().draftedAt.toMillis ? b.data().draftedAt.toMillis() : Infinity;
+    return tb - ta;
+  });
+  draftsListEl.innerHTML = '';
+  sorted.forEach(d => {
+    const data = d.data();
+    const when = data.draftedAt && data.draftedAt.toDate ? data.draftedAt.toDate().toLocaleString() : 'just now';
+    const n = Array.isArray(data.rows) ? data.rows.filter(r => (r.category || r.parameter || r.remark || '').trim()).length : 0;
+    const item = document.createElement('div');
+    item.className = 'saved-item';
+    item.innerHTML = `
+      <div class="meta-text">
+        <div class="win">${escapeHtml(data.winId || '(no WIN ID)')} — ${escapeHtml(data.agentName || 'No agent yet')} <span class="badge badge-unsent">Draft</span></div>
+        <div class="sub">${n} finding${n === 1 ? '' : 's'} · Case ${escapeHtml(data.caseId || '—')} · parked ${escapeHtml(when)}</div>
+      </div>
+      <div class="saved-actions">
+        <button class="btn" type="button" data-resume-draft="${d.id}">Resume</button>
+        <button class="btn btn-danger" type="button" data-discard-draft="${d.id}">Discard</button>
+      </div>`;
+    draftsListEl.appendChild(item);
+  });
+  draftsListEl.querySelectorAll('[data-resume-draft]').forEach(b =>
+    b.addEventListener('click', () => resumeDraft(b.getAttribute('data-resume-draft'))));
+  draftsListEl.querySelectorAll('[data-discard-draft]').forEach(b =>
+    b.addEventListener('click', () => discardDraft(b.getAttribute('data-discard-draft'))));
+}
+
+function resumeDraft(id) {
+  const d = latestDraftDocs.find(x => x.id === id);
+  if (!d) { setStatus('That draft could not be found', 'err'); return; }
+  if (formHasContent() && !confirm('The form has an audit you haven\'t saved. Resume this draft anyway and replace what\'s on screen?\n\n(Tip: Cancel, then click "Save as draft" first to park it.)')) return;
+  currentAuditId = id;
+  applyFormData(d.data());
+  saveDraft();
+  closeDraftsModal();
+  setStatus('Draft resumed — Save audit when it\'s done', 'ok');
+}
+
+async function discardDraft(id) {
+  if (!confirm('Permanently discard this draft?')) return;
+  try {
+    await deleteDoc(doc(db, 'audits', id));
+    if (currentAuditId === id) currentAuditId = null;
+    setStatus('Draft discarded', 'ok');
+  } catch (e) {
+    console.error(e);
+    setStatus('Failed to discard draft', 'err');
+  }
+}
+
+
+/* ---------------- Mark emailed / logged from the action bar ---------------- */
+const markSentBtn = document.getElementById('markSentBtn');
+const markLoggedBtn = document.getElementById('markLoggedBtn');
+
+function currentSavedDoc() {
+  return currentAuditId ? latestDocs.find(d => d.id === currentAuditId) : null;
+}
+
+function refreshMarkButtons() {
+  const d = currentSavedDoc();
+  const data = d ? d.data() : null;
+  markSentBtn.textContent = data && data.emailSent ? '✓ Emailed (undo)' : 'Mark emailed';
+  markLoggedBtn.textContent = data && data.loggedInQA ? '✓ Logged (undo)' : 'Mark logged';
+  markSentBtn.classList.toggle('btn-done', !!(data && data.emailSent));
+  markLoggedBtn.classList.toggle('btn-done', !!(data && data.loggedInQA));
+}
+
+markSentBtn.addEventListener('click', async () => {
+  const d = currentSavedDoc();
+  if (!d) { setStatus('Save this audit first, then you can mark it emailed', 'err'); return; }
+  await toggleEmailSent(d.id, !!d.data().emailSent);
+});
+markLoggedBtn.addEventListener('click', async () => {
+  const d = currentSavedDoc();
+  if (!d) { setStatus('Save this audit first, then you can mark it logged', 'err'); return; }
+  await toggleLoggedInQA(d.id, !!d.data().loggedInQA);
+});
+setInterval(refreshMarkButtons, 400);
 
 /* ---------------- Init ---------------- */
 const existingDraft = loadDraft();
