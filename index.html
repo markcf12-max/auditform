@@ -6,8 +6,8 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="styles.css?v=20260910r">
-<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.20.0/xlsx.full.min.js"></script>
+<link rel="stylesheet" href="styles.css?v=20260910v">
+<script src="xlsx.full.min.js"></script>
 </head>
 <body>
 <div class="app">
@@ -21,6 +21,9 @@
       <button class="btn" id="togglePipBtn" type="button">Floating preview</button>
       <button class="btn" id="openSavedAuditsBtn" type="button">
         Saved audits <span id="unsentBadge" class="badge-count" style="display:none;"></span>
+      </button>
+      <button class="btn" id="openDraftsBtn" type="button">
+        Drafts <span id="draftsBadge" class="badge-count badge-count-muted" style="display:none;"></span>
       </button>
       <button class="btn" id="openDeletedBtn" type="button">
         Deleted <span id="deletedBadge" class="badge-count badge-count-muted" style="display:none;"></span>
@@ -50,6 +53,13 @@
       <button class="btn" id="syncTeamLeadersBtn" type="button">Sync team leaders on all saved audits</button>
     </div>
     <input type="file" id="rosterFileInput" accept=".xlsx,.xls,.csv" style="display:none;">
+
+    <details class="roster-paste-details">
+      <summary>Faster option: paste straight from Excel</summary>
+      <p class="field-note">In Excel, select the Win ID, Employee Name, and Supervisor Name columns (in that order), copy them (Ctrl+C), then paste below. No file needed.</p>
+      <textarea id="rosterPasteArea" class="roster-paste-area" rows="5" placeholder="Paste copied Excel columns here — Win ID, Employee Name, Supervisor Name"></textarea>
+      <button class="btn btn-primary" id="updateRosterFromPasteBtn" type="button" style="margin-top:8px;">Update roster from pasted data</button>
+    </details>
   </div>
 
   <div class="panel no-print">
@@ -93,8 +103,11 @@
 
   <div class="panel no-print actions-bar sticky-bar">
     <button class="btn btn-primary" id="saveBtn" type="button">Save audit <span class="kbd">Ctrl+S</span></button>
+    <button class="btn" id="saveDraftBtn" type="button">Save as draft</button>
     <button class="btn" id="duplicateCurrentBtn" type="button">Duplicate as new</button>
     <button class="btn" id="newBtn" type="button">Start new (blank)</button>
+    <button class="btn" id="markSentBtn" type="button">Mark emailed</button>
+    <button class="btn" id="markLoggedBtn" type="button">Mark logged</button>
     <button class="btn" id="copyBtn" type="button">Copy report</button>
     <button class="btn" id="copySubjectBtn" type="button">Copy subject</button>
     <button class="btn" id="printBtn" type="button">Print / Save as PDF</button>
@@ -115,6 +128,17 @@
       <button class="btn btn-tiny" id="archiveAllBtn" type="button">Archive all ↓</button>
     </div>
     <div id="savedList" class="saved-list"><p class="empty-note">Connecting to Firestore…</p></div>
+  </div>
+</div>
+
+<div class="modal-overlay no-print" id="draftsModal" style="display:none;">
+  <div class="modal-card">
+    <div class="modal-header">
+      <h2>Drafts</h2>
+      <button class="btn btn-tiny" id="closeDraftsModalBtn" type="button">✕ Close</button>
+    </div>
+    <p class="field-note">Audits you parked to finish later. They stay out of Saved audits, stats and summaries until you resume and save them.</p>
+    <div id="draftsList" class="saved-list"><p class="empty-note">Connecting to Firestore…</p></div>
   </div>
 </div>
 
@@ -185,6 +209,6 @@
   <div class="stats-body" id="statsBody">Loading…</div>
 </div>
 
-<script type="module" src="script.js?v=20260910r"></script>
+<script type="module" src="script.js?v=20260910v"></script>
 </body>
 </html>
